@@ -65,7 +65,17 @@ var PHASES = [
   { key: 'ryellow',  label: '黄灯',     dur: 3000, straight: 'red',   left: 'red', right: 'yellow' },
   { key: 'allred',   label: '全红',     dur: 5000, straight: 'red',   left: 'red', right: 'red' },
 ];
-var CYCLE_MS = 79000;
+var CYCLE_MS = (function () {
+  var t = 0;
+  for (var i = 0; i < PHASES.length; i++) t += PHASES[i].dur;
+  return t;
+})();
+// 各相位起始时间（毫秒），由 PHASES 各段 dur 累加生成，避免与硬编码阈值失步
+var PHASE_START = (function () {
+  var starts = [], t = 0;
+  for (var i = 0; i < PHASES.length; i++) { starts.push(t); t += PHASES[i].dur; }
+  return starts;
+})();
 
 function mulberry32(seed) {
   var a = seed >>> 0;
@@ -99,6 +109,7 @@ function TrafficLightMatch(opts) {
   this.flowT = 0;         // M2：绿灯流动计时（毫秒，自绿灯亮起/上一步后累计）
   this._flowGreenKey = null; // M2：当前流动的绿灯集合 'straight' | 'left' | 'right' | null（变化时重置 flowT）
   this.drag = null;       // {r, c, x0, y0}
+  this._inputLockUntil = 0; // 输入锁截止时间（毫秒）：交换 0.15s / 消除 0.25s 动画期间不接受新操作
   this._texts = null;
   this.spriteBase = opts.spriteBase || 'web/sprites/'; // 小车图片目录（boot 传；minigame 壳传 assets/sprites/）
   this._createImage = opts.createImage || null; // minigame 壳可传 tt.createImage
@@ -120,7 +131,16 @@ TrafficLightMatch.FLOW_STEP_MS = FLOW_STEP_MS;
 TrafficLightMatch.FLOW_EXIT_MS = FLOW_EXIT_MS;
 TrafficLightMatch.FLOW_TURN_R = FLOW_TURN_R;
 
-// ---------- 布局换算 ----------
+// 开始按钮矩形（与 _renderMenu 绘制坐标共用同一常量，避免命中区与绘制失配）
+var START_BTN = { x: W / 2 - 90, y: 300, w: 180, h: 56 };
+
+TrafficLightMatch.START_BTN = START_BTN;
+
+// 开始按钮命中判定（boot 用，不在 game-core 里写死坐标）
+TrafficLightMatch.prototype.hitStartButton = function (x, y) {
+  return x >= START_BTN.x && x <= START_BTN.x + START_BTN.w &&
+    y >= START_BTN.y && y <= START_BTN.y + START_BTN.h;
+};
 
 TrafficLightMatch.prototype.cellCX = function (c) { return BOARD_X + c * CELL_W + CELL_W / 2; };
 TrafficLightMatch.prototype.cellCY = function (r) { return BOARD_Y + r * CELL_H + CELL_H / 2; };
@@ -134,21 +154,16 @@ TrafficLightMatch.prototype.cellAt = function (x, y) {
 
 TrafficLightMatch.prototype.phaseIndex = function () {
   var t = ((this.phaseT % CYCLE_MS) + CYCLE_MS) % CYCLE_MS;
-  if (t < 30000) return 0;
-  if (t < 33000) return 1;
-  if (t < 38000) return 2;
-  if (t < 53000) return 3;
-  if (t < 56000) return 4;
-  if (t < 61000) return 5;
-  if (t < 71000) return 6;
-  if (t < 74000) return 7;
-  return 8;
+  for (var i = PHASES.length - 1; i >= 0; i--) {
+    if (t >= PHASE_START[i]) return i;
+  }
+  return 0;
 };
 
 TrafficLightMatch.prototype.phaseInfo = function () {
   var i = this.phaseIndex();
   var t = ((this.phaseT % CYCLE_MS) + CYCLE_MS) % CYCLE_MS;
-  var start = [0, 30000, 33000, 38000, 53000, 56000, 61000, 71000, 74000][i];
+  var start = PHASE_START[i];
   return { def: PHASES[i], index: i, remain: (PHASES[i].dur - (t - start)) / 1000 };
 };
 
@@ -247,6 +262,8 @@ TrafficLightMatch.prototype.trySwap = function (a, b) {
     return 'red';
   }
   this._swapCells(a, b);
+  // 交换动画 0.15 秒：动画期间不接受新操作（逻辑板已变、车还在飘，避免误操作）
+  this._inputLockUntil = this.time + 150;
   return 'ok';
 };
 
@@ -263,9 +280,12 @@ TrafficLightMatch.prototype._clearGroup = function (cells) {
   var self = this;
   cells.forEach(function (p) {
     var car = self.board[p.r][p.c];
-    if (car) self.fx.push({ x: car.x, y: car.y, color: car.color, t0: self.time });
+    if (car) self.fx.push({ x: car.x, y: car.y, color: car.color, t0: self.time, dur: 250 });
     self.board[p.r][p.c] = null;
   });
+  // 消除动画 0.25 秒：动画期间不接受新操作；重力补入逻辑立即执行（单测依赖），
+  // 新车视觉上先在棋盘上方等 250ms 再滑下来（spawnDelayUntil），避免与淡出的旧车重叠
+  this._inputLockUntil = this.time + 250;
   this._gravityAndRefill();
 };
 
@@ -279,7 +299,9 @@ TrafficLightMatch.prototype._gravityAndRefill = function () {
     for (var i = 0; i < stack.length; i++, r2--) this.board[r2][c] = stack[i];
     var above = 1;
     for (; r2 >= 0; r2--) {
-      this.board[r2][c] = this._newCar(r2, c, this._pickColor(r2, c), above);
+      var car = this._newCar(r2, c, this._pickColor(r2, c), above);
+      car.spawnDelayUntil = this.time + 250;
+      this.board[r2][c] = car;
       above++;
     }
   }
@@ -339,6 +361,7 @@ TrafficLightMatch.prototype._showHint = function (text) {
 
 TrafficLightMatch.prototype.pointerDown = function (x, y) {
   if (this.phase !== 'playing') return;
+  if (this._inputLocked()) return;
   var cell = this.cellAt(x, y);
   if (!cell) { this.tapGroup = null; this._tapCell = null; this.drag = null; return; }
   // 点按消除不看灯：任何相位、任何车道都能点（红灯车道也不拒绝）
@@ -350,16 +373,19 @@ TrafficLightMatch.prototype.pointerDown = function (x, y) {
 
 TrafficLightMatch.prototype.pointerMove = function (x, y) {
   if (!this.drag || this.phase !== 'playing') return;
+  if (this._inputLocked()) return;
   var dx = x - this.drag.x0, dy = y - this.drag.y0;
   if (Math.abs(dx) < 24 && Math.abs(dy) < 24) return;
-  var dc = dx > 24 ? 1 : (dx < -24 ? -1 : 0);
-  var dr = dy > 24 ? 1 : (dy < -24 ? -1 : 0);
+  // 阈值与方向计算统一口径（都用 >= 24）：dx 恰为 24 时也算换车方向，避免 dc/dr 算出 0 导致无声取消高亮
+  var dc = dx >= 24 ? 1 : (dx <= -24 ? -1 : 0);
+  var dr = dy >= 24 ? 1 : (dy <= -24 ? -1 : 0);
   var a = { r: this.drag.r, c: this.drag.c };
   var b = { r: a.r + dr, c: a.c + dc };
+  // 目标格越界：保留 drag/tapGroup（不取消高亮），等玩家拖回来或抬起按当前棋盘重算
+  if (b.r < 0 || b.r >= ROWS || b.c < 0 || b.c >= COLS) return;
   this.drag = null;
   this.tapGroup = null; // 拖动换车，取消高亮
   this._tapCell = null;
-  if (b.r < 0 || b.r >= ROWS || b.c < 0 || b.c >= COLS) return;
   this.trySwap(a, b);
 };
 
@@ -368,6 +394,7 @@ TrafficLightMatch.prototype.pointerUp = function () {
     this.drag = null; this.tapGroup = null; this._tapCell = null;
     return;
   }
+  if (this._inputLocked()) { this.drag = null; this.tapGroup = null; this._tapCell = null; return; }
   if (!this.drag) { this.tapGroup = null; this._tapCell = null; return; } // 已拖动换过车
   // 没拖够换车距离，是一次点按：按下后棋盘可能动过，
   // 以按下的格子在当前棋盘上重算它所在的那一片（≥3 才清）；存下的 tapGroup 只做高亮用
@@ -393,6 +420,8 @@ TrafficLightMatch.prototype.startGame = function () {
   this.phaseT = 0;
   this.flowT = 0;
   this._flowGreenKey = null;
+  this.drag = null;
+  this._inputLockUntil = 0;
   this._fillBoard();
 };
 
@@ -400,6 +429,24 @@ TrafficLightMatch.prototype.backToMenu = function () {
   this.phase = 'menu';
   this.tapGroup = null;
   this._tapCell = null;
+  this.drag = null;
+  this._inputLockUntil = 0;
+  this.hint = null;
+  this.fx = [];
+  this.flowT = 0;
+  this._flowGreenKey = null;
+};
+
+// 只清空按压/拖动残留状态（pointercancel、窗口失焦时用，不触发点按消除）
+TrafficLightMatch.prototype.clearDrag = function () {
+  this.drag = null;
+  this.tapGroup = null;
+  this._tapCell = null;
+};
+
+// 输入是否被动画锁住（交换 0.15s / 消除 0.25s 动画期间不接受新操作）
+TrafficLightMatch.prototype._inputLocked = function () {
+  return this.time < this._inputLockUntil;
 };
 
 TrafficLightMatch.prototype.resize = function (w, h, dpr) {
@@ -412,7 +459,10 @@ TrafficLightMatch.prototype.resize = function (w, h, dpr) {
 };
 
 TrafficLightMatch.prototype.update = function (dt) {
-  dt = dt || 16;
+  // 钳制异常 dt：负值 / NaN / 超大值都会让相位、流动、缓动算飞。
+  // 上限 5000ms：单测直接调 update(1200) 模拟按压 1.2 秒是合法调用，不能钳到 100；
+  // 生产帧循环 start() 里已另有 50ms 兜底。
+  dt = Math.max(0, Math.min(5000, +dt || 16));
   this.time += dt;
   if (this.phase === 'playing') {
     this.phaseT += dt;
@@ -420,10 +470,11 @@ TrafficLightMatch.prototype.update = function (dt) {
   // M2 绿灯车流：绿灯集合变化（相位切换）时重置计时；绿灯期间每 1200ms 一个流动步。
   // 黄灯/红灯不流动；菜单时不流动；流动与换车不互斥。
   // 手指按着（drag 置着，点按或拖动未抬起）时不流动：棋盘在一次按压期间不动，抬起后再接着流。
+  // 消除后 250ms 输入锁期间也不流动：刚补入的新车还在棋盘上方等着，流动步会把冻住的新车顶走、从天上开走（Codex 复审发现的问题）。
   if (this.phase === 'playing') {
     var gk = this.laneGreen(1) ? 'straight' : (this.laneGreen(0) ? 'left' : (this.laneGreen(4) ? 'right' : null));
     if (gk !== this._flowGreenKey) { this._flowGreenKey = gk; this.flowT = 0; }
-    if (gk && !this.drag) {
+    if (gk && !this.drag && !this._inputLocked()) {
       this.flowT += dt;
       if (this.flowT >= FLOW_STEP_MS) {
         this._flowStep();
@@ -431,11 +482,12 @@ TrafficLightMatch.prototype.update = function (dt) {
       }
     }
   }
-  // 渲染缓动：车滑向目标格
+  // 渲染缓动：车滑向目标格；刚补入的新车先在棋盘上方等 250ms（等消除淡出走完），再滑下来，避免与淡出的旧车重叠
   for (var r = 0; r < ROWS; r++) {
     for (var c = 0; c < COLS; c++) {
       var car = this.board[r][c];
       if (!car) continue;
+      if (car.spawnDelayUntil && this.time < car.spawnDelayUntil) continue;
       var tx = this.cellCX(c), ty = this.cellCY(r);
       var k = Math.min(1, dt * 0.02);
       car.x += (tx - car.x) * k;
@@ -474,13 +526,27 @@ TrafficLightMatch.prototype.stop = function () {
 
 // ---------- 测试钩子 ----------
 
-// 直接布盘：grid 为 7×5 的颜色序号数组
+// 直接布盘：grid 为 7×5 的颜色序号数组；越界颜色序号钳制到 0–4，避免渲染时 COLORS[color] 为 undefined
 TrafficLightMatch.prototype._setBoard = function (grid) {
   this.board = [];
   for (var r = 0; r < ROWS; r++) {
     this.board.push([]);
     for (var c = 0; c < COLS; c++) {
-      this.board[r].push(this._newCar(r, c, grid[r][c], 0));
+      var col = grid[r] && grid[r][c];
+      col = Math.max(0, Math.min(COLORS.length - 1, col | 0));
+      this.board[r].push(this._newCar(r, c, col, 0));
+    }
+  }
+};
+
+// 直接改色：grid 为 7×5 的颜色序号数组，只改已有车的 color，不重建车对象（位置/缓动状态保留）；越界钳制到 0–4
+TrafficLightMatch.prototype._setColors = function (grid) {
+  for (var r = 0; r < ROWS; r++) {
+    for (var c = 0; c < COLS; c++) {
+      var car = this.board[r] && this.board[r][c];
+      if (!car) continue;
+      var col = grid[r] && grid[r][c];
+      car.color = Math.max(0, Math.min(COLORS.length - 1, col | 0));
     }
   }
 };
@@ -534,9 +600,9 @@ TrafficLightMatch.prototype._renderMenu = function (ctx) {
   this._drawSignalHead(ctx, W / 2 - 78, 200, 'red', 'arrow');
   this._drawSignalHead(ctx, W / 2 - 20, 200, 'green', 'round');
   this._drawSignalHead(ctx, W / 2 + 38, 200, 'green', 'arrow-right');
-  // 开始按钮
+  // 开始按钮（坐标与 hitStartButton 共用 START_BTN 常量）
   ctx.fillStyle = '#27ae60';
-  this._rr(ctx, W / 2 - 90, 300, 180, 56, 28);
+  this._rr(ctx, START_BTN.x, START_BTN.y, START_BTN.w, START_BTN.h, 28);
   ctx.fill();
   this._text(ctx, '开始游戏', W / 2, 329, 24, '#ffffff', 'center', true);
   // 玩法说明（30 字，13px 刚好放得下）
@@ -657,6 +723,54 @@ TrafficLightMatch.prototype._drawLaneArrow = function (ctx, cx, y, kind) {
   }
 };
 
+// 静态顶层（斑马线、车道箭头、分隔虚线、路面边线）：与相位无关，每帧不变。
+// 由 _renderGame 调用（无缓存时直绘），或由 _getTopCache 画进离屏 canvas。
+TrafficLightMatch.prototype._drawTopStatic = function (ctx) {
+  // 人行横道（斑马线）
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  for (var z = 0; z < 10; z++) {
+    ctx.fillRect(BOARD_X + z * 38, 152, 20, 20);
+  }
+  // 车道箭头条
+  var kinds = ['left', 'straight', 'straight', 'straight', 'right'];
+  for (var k = 0; k < COLS; k++) {
+    this._drawLaneArrow(ctx, this.cellCX(k), 198, kinds[k]);
+  }
+  // 车道分隔虚线
+  ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([10, 10]);
+  for (var d = 1; d < COLS; d++) {
+    var lx = BOARD_X + d * CELL_W;
+    ctx.beginPath();
+    ctx.moveTo(lx, BOARD_Y);
+    ctx.lineTo(lx, BOARD_Y + ROWS * CELL_H);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  // 路面边线
+  ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(BOARD_X, BOARD_Y, COLS * CELL_W, ROWS * CELL_H);
+};
+
+// 静态顶层缓存到离屏 canvas（逻辑尺寸 W×H），每帧只 drawImage；
+// 无 document 时（Node 单测）返回 null，调用方回落直绘，画面完全一致。
+TrafficLightMatch.prototype._getTopCache = function () {
+  if (this._topCache) return this._topCache;
+  if (typeof document === 'undefined') return null;
+  var cv;
+  try {
+    cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+  } catch (e) { return null; }
+  var c2 = cv.getContext('2d');
+  if (!c2) return null;
+  this._drawTopStatic(c2);
+  this._topCache = cv;
+  return cv;
+};
+
 TrafficLightMatch.prototype._renderGame = function (ctx) {
   var info = this.phaseInfo();
   var def = info.def;
@@ -685,32 +799,10 @@ TrafficLightMatch.prototype._renderGame = function (ctx) {
     else ctx.fillStyle = 'rgba(231,76,60,0.10)';
     ctx.fillRect(BOARD_X + c * CELL_W, BOARD_Y, CELL_W, ROWS * CELL_H);
   }
-  // 人行横道（斑马线）
-  ctx.fillStyle = 'rgba(255,255,255,0.85)';
-  for (var z = 0; z < 10; z++) {
-    ctx.fillRect(BOARD_X + z * 38, 152, 20, 20);
-  }
-  // 车道箭头条
-  var kinds = ['left', 'straight', 'straight', 'straight', 'right'];
-  for (var k = 0; k < COLS; k++) {
-    this._drawLaneArrow(ctx, this.cellCX(k), 198, kinds[k]);
-  }
-  // 车道分隔虚线
-  ctx.strokeStyle = 'rgba(255,255,255,0.6)';
-  ctx.lineWidth = 2;
-  ctx.setLineDash([10, 10]);
-  for (var d = 1; d < COLS; d++) {
-    var lx = BOARD_X + d * CELL_W;
-    ctx.beginPath();
-    ctx.moveTo(lx, BOARD_Y);
-    ctx.lineTo(lx, BOARD_Y + ROWS * CELL_H);
-    ctx.stroke();
-  }
-  ctx.setLineDash([]);
-  // 路面边线
-  ctx.strokeStyle = 'rgba(255,255,255,0.8)';
-  ctx.lineWidth = 3;
-  ctx.strokeRect(BOARD_X, BOARD_Y, COLS * CELL_W, ROWS * CELL_H);
+  // 静态顶层：有缓存时 drawImage，无缓存（Node）时直绘
+  var topCache = this._getTopCache();
+  if (topCache) ctx.drawImage(topCache, 0, 0);
+  else this._drawTopStatic(ctx);
   // 特效：消除淡出 / 开走（直行上滑＋淡出；左转/右转沿弧线拐弯＋转车身＋淡出）
   for (var i = 0; i < this.fx.length; i++) {
     var f = this.fx[i];
@@ -729,14 +821,25 @@ TrafficLightMatch.prototype._renderGame = function (ctx) {
     }
     ctx.globalAlpha = 1;
   }
-  // 小车
+  // 小车：点按候选片里的车轻微放大 1.06（DESIGN.md 选中态：白框＋轻微放大）
+  // 棋盘裁剪：刚补入的新车在消除淡出期间先等在棋盘上方（spawnDelayUntil），
+  // 裁剪后它们只在滑进棋盘后才可见，不会飘到天空/HUD/信号灯上（Codex 复审发现的问题）
+  var hl = {};
+  if (this.tapGroup) {
+    for (var hi = 0; hi < this.tapGroup.length; hi++) hl[this.tapGroup[hi].r + ',' + this.tapGroup[hi].c] = true;
+  }
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(BOARD_X, BOARD_Y, COLS * CELL_W, ROWS * CELL_H);
+  ctx.clip();
   for (var r = 0; r < ROWS; r++) {
     for (var cc = 0; cc < COLS; cc++) {
       var car = this.board[r][cc];
       if (!car) continue;
-      this._drawCar(ctx, car.x, car.y, car.color, 1);
+      this._drawCar(ctx, car.x, car.y, car.color, hl[r + ',' + cc] ? 1.06 : 1);
     }
   }
+  ctx.restore();
   // 点按候选片高亮：片里每辆车一个白框
   if (this.tapGroup) {
     ctx.strokeStyle = '#ffffff';
@@ -840,26 +943,10 @@ TrafficLightMatch.prototype._drawRoofMark = function (ctx, color, cy) {
 // 5 色不变，车身色一眼可辨；车型统一，只改细节。
 // rot（弧度，默认 0）：转弯退出时整辆车身（图片＋程序画法、车顶区分图形）
 // 跟着转，地面阴影不转；棋盘上的车永远 rot=0（车头朝上）。
-TrafficLightMatch.prototype._drawCar = function (ctx, x, y, color, scale, rot) {
+// 程序画法车身（车头朝上，绕原点绘制）：车身、车灯、车窗、车顶板＋区分图形、尾灯、车轮。
+// 由 _drawCar 调用（无缓存时直绘），或由 _getCarBodyCache 画进离屏 canvas。
+TrafficLightMatch.prototype._drawCarBodyProc = function (ctx, color) {
   var def = COLORS[color];
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.scale(scale, scale);
-  // 车底柔和阴影（椭圆，比车身略大一圈；不跟着车身转）
-  ctx.fillStyle = 'rgba(0,0,0,0.28)';
-  ctx.beginPath();
-  ctx.ellipse(0, 3, 29, 25, 0, 0, Math.PI * 2);
-  ctx.fill();
-  // 车身整体旋转（图片车、程序车、车顶区分图形都在这个旋转里）
-  ctx.save();
-  if (rot) ctx.rotate(rot);
-  // 图片车：加载成功就用图片画车身，车顶区分图形仍由程序画在车顶正中
-  if (this._drawCarSprite(ctx, color)) {
-    this._drawRoofMark(ctx, color, 7);
-    ctx.restore();
-    ctx.restore();
-    return;
-  }
   // 车身：车头（上）收窄、车尾（下）略宽，修长 52×50
   ctx.beginPath();
   ctx.moveTo(-14, -25);
@@ -951,6 +1038,53 @@ TrafficLightMatch.prototype._drawCar = function (ctx, x, y, color, scale, rot) {
     ctx.arc(wx + 4, wy, 1, 0, Math.PI * 2);
     ctx.fill();
   }
+};
+
+// 程序画法车身按颜色预渲染（离屏 canvas 72×64，车身中心在 (36,32)）；
+// 无 document 时（Node 单测）返回 null，调用方回落直绘。
+TrafficLightMatch.prototype._getCarBodyCache = function (color) {
+  if (!this._carBodyCache) this._carBodyCache = {};
+  if (this._carBodyCache[color]) return this._carBodyCache[color];
+  if (typeof document === 'undefined') return null;
+  var cv;
+  try {
+    cv = document.createElement('canvas');
+    cv.width = 72; cv.height = 64;
+  } catch (e) { return null; }
+  var c2 = cv.getContext('2d');
+  if (!c2) return null;
+  c2.translate(36, 32);
+  this._drawCarBodyProc(c2, color);
+  this._carBodyCache[color] = cv;
+  return cv;
+};
+
+TrafficLightMatch.prototype._drawCar = function (ctx, x, y, color, scale, rot) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+  // 车底柔和阴影（椭圆，比车身略大一圈；不跟着车身转）
+  ctx.fillStyle = 'rgba(0,0,0,0.28)';
+  ctx.beginPath();
+  ctx.ellipse(0, 3, 29, 25, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // 车身整体旋转（图片车、程序车、车顶区分图形都在这个旋转里）
+  ctx.save();
+  if (rot) ctx.rotate(rot);
+  // 图片车：加载成功就用图片画车身，车顶区分图形仍由程序画在车顶正中
+  if (this._drawCarSprite(ctx, color)) {
+    this._drawRoofMark(ctx, color, 7);
+    ctx.restore();
+    ctx.restore();
+    return;
+  }
+  // 程序画法：按颜色预渲染到离屏 canvas（每色一张），每帧只 drawImage；无 document 时回落直绘
+  var bodyCache = this._getCarBodyCache(color);
+  if (bodyCache) {
+    ctx.drawImage(bodyCache, -36, -32);
+  } else {
+    this._drawCarBodyProc(ctx, color);
+  }
   ctx.restore(); // 车身旋转
   ctx.restore(); // 平移＋缩放
 };
@@ -1004,10 +1138,12 @@ window.__SPRITES__ = {"car-0":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAALE
   canvas.addEventListener('pointerdown', function (e) {
     if (game.phase === 'menu') {
       var p = toLogical(e);
-      // 开始按钮：x 120–300，y 300–356
-      if (p.x >= 120 && p.x <= 300 && p.y >= 300 && p.y <= 356) game.startGame();
+      // 开始按钮命中由 game 判定（与菜单绘制共用同一矩形常量，不在 boot 写死坐标）
+      if (game.hitStartButton(p.x, p.y)) game.startGame();
       return;
     }
+    // 指针捕获：按住后拖出画布再抬起，canvas 仍能收到 pointerup，避免 drag 永久卡住
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
     var q = toLogical(e);
     game.pointerDown(q.x, q.y);
   });
@@ -1015,8 +1151,10 @@ window.__SPRITES__ = {"car-0":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAALE
     var q = toLogical(e);
     game.pointerMove(q.x, q.y);
   });
-  canvas.addEventListener('pointerup', function () { game.pointerUp(); });
-  canvas.addEventListener('pointercancel', function () { game.pointerUp(); });
+  // pointerup/cancel 挂到 window：指针已在画布外抬起也能收到；cancel/失焦只清 drag，不触发点按消除
+  window.addEventListener('pointerup', function () { game.pointerUp(); });
+  window.addEventListener('pointercancel', function () { game.clearDrag(); });
+  window.addEventListener('blur', function () { game.clearDrag(); });
 })();
 
 </script>

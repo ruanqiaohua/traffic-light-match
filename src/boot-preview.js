@@ -41,10 +41,12 @@
   canvas.addEventListener('pointerdown', function (e) {
     if (game.phase === 'menu') {
       var p = toLogical(e);
-      // 开始按钮：x 120–300，y 300–356
-      if (p.x >= 120 && p.x <= 300 && p.y >= 300 && p.y <= 356) game.startGame();
+      // 开始按钮命中由 game 判定（与菜单绘制共用同一矩形常量，不在 boot 写死坐标）
+      if (game.hitStartButton(p.x, p.y)) game.startGame();
       return;
     }
+    // 指针捕获：按住后拖出画布再抬起，canvas 仍能收到 pointerup，避免 drag 永久卡住
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
     var q = toLogical(e);
     game.pointerDown(q.x, q.y);
   });
@@ -52,6 +54,8 @@
     var q = toLogical(e);
     game.pointerMove(q.x, q.y);
   });
-  canvas.addEventListener('pointerup', function () { game.pointerUp(); });
-  canvas.addEventListener('pointercancel', function () { game.pointerUp(); });
+  // pointerup/cancel 挂到 window：指针已在画布外抬起也能收到；cancel/失焦只清 drag，不触发点按消除
+  window.addEventListener('pointerup', function () { game.pointerUp(); });
+  window.addEventListener('pointercancel', function () { game.clearDrag(); });
+  window.addEventListener('blur', function () { game.clearDrag(); });
 })();
